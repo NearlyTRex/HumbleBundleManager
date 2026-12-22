@@ -54,22 +54,22 @@ class HttpBot(object):
         hsh = urllib2.HTTPSHandler(debuglevel=1 if debug else 0)
         cp  = urllib2.HTTPCookieProcessor(cookiejar)
         self._opener = urllib2.build_opener(hh, hsh, cp)
+        if tag:
+            self._opener.addheaders = [("User-Agent", tag)]
         scheme, netloc, path, q, f  = urlparse.urlsplit(base_url, "http")
         if not netloc:
             netloc, _, path = path.partition('/')
         self.base_url = urlparse.urlunsplit((scheme, netloc, path, q, f))
 
-    def get(self, url, postdata=None):
+    def get(self, url, postdata=None, headers=None):
         """ Send an HTTP request, either GET (if no postdata) or POST
             Keeps session and other cookies.
-            postdata is a dict with name/value pairs
+            postdata is the request body, in bytes
+            headers is a dict with name/value pairs
             url can be absolute or relative to base_url
         """
         url = urlparse.urljoin(self.base_url, url)
-        if postdata:
-            return self._opener.open(url, urllib.urlencode(postdata))
-        else:
-            return self._opener.open(url)
+        return self._opener.open(urllib2.Request(url, postdata, headers or {}))
 
     def download(self, url, path=None, md5sum=None, expected_size=0,
                  progress=True, keep_partial=False, chunk_size=0):
