@@ -23,9 +23,6 @@
 # - Log to file, with debug or info level
 # - Add --clear-cache, --clear-credentials, --clear-data, and --purge
 
-HB_USERNAME = ""
-HB_PASSWORD = ""
-
 import os
 import os.path as osp
 import sys
@@ -34,33 +31,20 @@ import json
 import logging
 import argparse
 import time
-import threading
 import subprocess
 import shlex
 import shutil
 
-try:
-    import cookielib
-    from urlparse import urljoin, urlsplit, parse_qs
-    import Queue
-except ImportError:  # Python 3
-    import http.cookiejar as cookielib
-    from urllib.parse import urljoin, urlsplit, parse_qs
-    import queue as Queue
+import http.cookiejar as cookielib
+from multiprocessing.pool import ThreadPool
+from urllib.parse import quote, urlsplit
 
 # Debian/Ubuntu: python[3]-xdg
 # PyPI: pyxdg
 import xdg.BaseDirectory as xdg
 
-try:
-    # Debian/Ubuntu: python[3]-keyring
-    # PyPI: keyring
-    import keyring
-except ImportError:
-    keyring = None
-
-
 import httpbot
+import humblesite
 
 
 log = logging.getLogger(__name__)
@@ -72,7 +56,6 @@ APPNAME   = __name__
 DATADIR   = osp.dirname(osp.realpath(__file__))
 CONFIGDIR = osp.join(xdg.xdg_config_home, APPNAME)
 CACHEDIR  = osp.join(xdg.xdg_cache_home, APPNAME)
-AUTHFILE  = osp.join(CONFIGDIR, "login.auth")
 COOKIEJAR = osp.join(CONFIGDIR, "cookies.txt")
 
 
@@ -83,14 +66,27 @@ class HumbleBundle(httpbot.HttpBot):
 
     name = "Humble Bundle"
     url = "https://www.humblebundle.com"
-    auth_urls = ("/login", "/user/humbleguard")
+    auth_host = "auth.humblebundle.com"
 
-    def __init__(self, username=None, password=None, auth=None, code=None,
-                 datadir=None, configdir=None, cachedir=None, cookiejar=None,
-                 debug=False):
-        self.username = username
-        self.password = password
+    # Sent with every request, as the site refuses Python's default
+    user_agent = "humblebundle-manager"
 
+    # Humble's sessions last 90 days
+    session_seconds = 90 * 24 * 60 * 60
+
+    # Library items to ask for in each request, and purchases read at a time
+    list_limit = 1000
+    workers = 4
+
+    # Attempts at a request that the server fails, and the wait between them
+    attempts = 3
+    retry_seconds = 2
+
+    def __init__(self, auth=None, datadir=None, configdir=None, cachedir=None,
+                 cookiejar=None, debug=False, update=False):
+        """ auth is the (name, value) of a session cookie. If not set, the one
+            from the last usage is used
+        """
         self.datadir   = datadir   or DATADIR
         self.configdir = configdir or CONFIGDIR
         self.cachedir  = cachedir  or CACHEDIR
@@ -104,53 +100,15 @@ class HumbleBundle(httpbot.HttpBot):
         try:
             self.cookiejar.load()
         except (IOError, cookielib.LoadError) as e:
-            log.error('Error reading cookies: %s', e)
+            log.info('Could not read cookies: %s', e)
 
         if auth:
-            log.info("Injecting authenticated cookie")
-            expires = int(auth.split('|')[1]) + 730 * 24 * 60 * 60
-            cookie = cookielib.Cookie(version = 0,
-                                      name = '_simpleauth_sess',
-                                      value = auth,
-                                      port = None,
-                                      port_specified = False,
-                                      domain = urlsplit(self.url)[1],
-                                      domain_specified = False,
-                                      domain_initial_dot = False,
-                                      path = '/',
-                                      path_specified = False,
-                                      secure = True,
-                                      expires = expires,
-                                      discard = False,
-                                      comment = None,
-                                      comment_url = None,
-                                      rest={},)
-            self.cookiejar.set_cookie(cookie)
+            self._set_session(*auth)
 
         super(HumbleBundle, self).__init__(self.url,
-                                           tag=APPNAME,
+                                           tag=self.user_agent,
                                            cookiejar=self.cookiejar,
                                            debug=debug)
-
-        if code:
-            log.info("Validating browser code at '%s/user/humbleguard'",
-                     self.url)
-            try:
-                # Load coockies in unlikely case that cookies.txt was not present
-                self.get("/")
-                token = None
-                for cookie in self.cookiejar:
-                    if cookie.name == 'csrf_cookie':
-                        token = cookie.value
-                if token is None:
-                    raise HumbleBundleError("Missing CSRF token")
-                self.get("/user/humbleguard",
-                               {'goto': "/home",
-                                'qs'  : "",
-                                '_le_csrf_token'  : token,
-                                'code': code.upper()})
-            except httpbot.HTTPError as e:
-                raise HumbleBundleError("Incorrect browser verification code")
 
         # "purchases" in the website. May be non-bundle like Store Purchases
         self.bundles = {}
@@ -158,6 +116,9 @@ class HumbleBundle(httpbot.HttpBot):
         self.games   = {}
 
         # Load bundles and games
+        if update:
+            self.update()
+            return
         try:
             with open(osp.join(self.configdir, "bundles.json")) as fp1:
                 with open(osp.join(self.configdir, "games.json")) as fp2:
@@ -169,6 +130,42 @@ class HumbleBundle(httpbot.HttpBot):
             self._merge()
         except IOError:
             self.update()
+
+
+    def _set_session(self, name, value):
+        log.info("Injecting session cookie")
+        for cookie in list(self.cookiejar):
+            if humblesite.is_session_name(cookie.name):
+                self.cookiejar.clear(cookie.domain, cookie.path, cookie.name)
+        self.cookiejar.set_cookie(cookielib.Cookie(
+            version = 0,
+            name = name,
+            value = value,
+            port = None,
+            port_specified = False,
+            domain = ".humblebundle.com",
+            domain_specified = True,
+            domain_initial_dot = True,
+            path = '/',
+            path_specified = True,
+            secure = True,
+            expires = int(time.time()) + self.session_seconds,
+            discard = False,
+            comment = None,
+            comment_url = None,
+            rest = {}))
+        self._save_cookies()
+
+
+    def _save_cookies(self):
+        log.debug("Saving cookies to '%s'", self.cookiejar.filename)
+        try:
+            # Create it private, as it holds the session
+            os.close(os.open(self.cookiejar.filename, os.O_WRONLY | os.O_CREAT, 0o600))
+            os.chmod(self.cookiejar.filename, 0o600)
+            self.cookiejar.save()
+        except IOError as e:
+            log.error("Error saving cookies: %s", e)
 
 
     def _merge(self):
@@ -196,35 +193,153 @@ class HumbleBundle(httpbot.HttpBot):
 
     def update(self):
         '''Fetch all bundles and games from the server, rebuilding the cache'''
-        self.bundles = {}
-        self.games   = {}
+        log.info("Retrieving library from '%s%s'", self.url, humblesite.LIBRARY_PATH)
+        items = {item.get('id'): item for item in self._list_library()
+                 if item.get('type') == humblesite.DOWNLOAD_TYPE}
+        purchases = list(dict.fromkeys(item.get('productEntitlementId')
+                                       for item in items.values()))
+        if not all(purchases) or not all(item.get('contentId') for item in items.values()):
+            raise HumbleBundleError(self._site_changed("library items have no id"))
 
-        # Get the keys
-        log.info("Retrieving keys from '%s/home/keys'", self.url)
-        match = re.search(r'^.*[\'"]?gamekeys[\'"]?\s*[:=]\s*(\[.*\])',
-                          self.get('/home/keys').read().decode('utf-8'),
-                          re.MULTILINE)
-        if not match:
-            raise HumbleBundleError("GameKeys list not found")
+        # Read them all before replacing any data
+        with ThreadPool(self.workers) as pool:
+            pages = pool.map(self._read_purchase, purchases)
 
-        # Loop the bundles
-        queue = Queue.Queue()
-        keys = json.loads(match.groups()[0])
-        for key in keys:
-            t = threading.Thread(target=self._load_key, args=(key, True, queue))
-            t.daemon = True
-            t.start()
+        bundles = {}
+        games   = {}
+        for purchase, (title, entitlements) in zip(purchases, pages):
+            names = set()
+            for key, entitlement in entitlements.items():
+                if key not in items:
+                    log.debug("Not in the library list: '%s'", entitlement.get('title'))
+                    continue
+                name = items[key]['contentId']
+                names.add(name)
+                # A game may be in many purchases. Keep the most recent
+                games.setdefault(name, {
+                    'machine_name': name,
+                    'human_name'  : items[key].get('title') or "",
+                    'bundle'      : purchase,
+                    'entitlement' : key,
+                    'downloads'   : self._parse(humblesite.game_downloads, entitlement),
+                })
+            bundles[purchase] = {
+                'machine_name': purchase,
+                'human_name'  : title,
+                'games'       : sorted(names),
+            }
 
-        for __ in range(len(keys)):
-            bundle, games = queue.get()
-            self.bundles.update(bundle)
-            self.games.update(games)
-
+        self.bundles = bundles
+        self.games   = games
         log.info("Updated %d games from %d bundles",
                  len(self.games),
                  len(self.bundles))
         self._merge()
         self._save_data()
+        self._save_cookies()
+
+
+    def _site_changed(self, reason):
+        return "Humble Bundle's site has changed and cannot be read: %s" % reason
+
+
+    def _parse(self, parser, *args):
+        try:
+            return parser(*args)
+        except humblesite.SiteChangedError as e:
+            raise HumbleBundleError(self._site_changed(e))
+
+
+    def _rejected(self):
+        return HumbleBundleError(
+            "Not signed in, or the session expired. Sign in to %s with a browser"
+            " and provide its %s... cookie with --auth or --cookies" %
+            (self.url, humblesite.SESSION_COOKIE_PREFIX))
+
+
+    def _fetch(self, path, postdata=None, headers=None):
+        '''Content of a page of the site, trying again if the server fails'''
+        for attempt in range(1, self.attempts + 1):
+            try:
+                res = self.get(path, postdata, headers)
+                if urlsplit(res.geturl()).hostname == self.auth_host:
+                    raise self._rejected()
+                return res.read()
+            except httpbot.HTTPError as e:
+                if e.code == 401 or urlsplit(e.geturl() or "").hostname == self.auth_host:
+                    raise self._rejected()
+                if (e.code != 429 and e.code < 500) or attempt == self.attempts:
+                    raise HumbleBundleError("Could not retrieve '%s': %d %s" %
+                                            (path, e.code, e.reason))
+                log.info("Retrying '%s': %d %s", path, e.code, e.reason)
+                time.sleep(self.retry_seconds * attempt)
+
+
+    def _find_action(self, path, name):
+        '''Id of a server action, from the scripts of a page that uses it'''
+        page = self._fetch(path)
+        if humblesite.is_login_redirect(page):
+            raise self._rejected()
+        for script in humblesite.script_paths(page):
+            action = humblesite.find_action(self._fetch(script), name)
+            if action:
+                return action
+        raise HumbleBundleError(self._site_changed("no action %s" % name))
+
+
+    def _call_action(self, path, action, request):
+        '''Answer of a server action, as if called by a page of the site'''
+        postdata, headers = request
+        return self._fetch(path, postdata, dict(headers, **{
+            'Accept'     : "text/x-component",
+            'Next-Action': action,
+            'Origin'     : self.url}))
+
+
+    def _list_library(self):
+        action = self._find_action(humblesite.LIBRARY_PATH, humblesite.LIST_ACTION)
+        items = []
+        page  = 1
+        while True:
+            answer = self._call_action(humblesite.LIBRARY_PATH, action,
+                                       humblesite.list_request(page, self.list_limit))
+            results, total = self._parse(humblesite.parse_list, answer)
+            if results is None:
+                raise self._rejected()
+            items += results
+            if not results or len(items) >= total:
+                return items
+            page += 1
+
+
+    def _purchase_path(self, purchase):
+        return "%s/%s" % (humblesite.LIBRARY_PATH, quote(purchase, safe=""))
+
+
+    def _read_purchase(self, purchase):
+        log.info("Retrieving purchase '%s'", purchase)
+        payload = self._fetch(self._purchase_path(purchase),
+                              headers={'RSC': "1", 'Accept': "text/x-component"})
+        if humblesite.is_login_redirect(payload):
+            raise self._rejected()
+        return self._parse(humblesite.parse_purchase, payload)
+
+
+    def _signed_url(self, game, entitlement, filename):
+        '''Temporary link to a file. Only some purchase pages have it already'''
+        url = humblesite.find_signed_url(entitlement.get('signedUrls'), filename)
+        if url:
+            return url
+        path = self._purchase_path(game['bundle'])
+        answer = self._call_action(path,
+                                   self._find_action(path, humblesite.SIGN_ACTION),
+                                   humblesite.sign_request(game['entitlement']))
+        for row in humblesite.parse_rows(answer):
+            url = humblesite.find_signed_url(row, filename)
+            if url:
+                return url
+        raise HumbleBundleError("Humble Bundle gave no download link for '%s'" %
+                                game['machine_name'])
 
 
     def _save_data(self):
@@ -239,61 +354,20 @@ class HumbleBundle(httpbot.HttpBot):
                 log.error("Error saving cache data: %s", e)
 
 
-    def _load_key(self, key, batch=False, queue=None):
-
-        url = "/api/v1/order/%s" % key
-        log.info("Retrieving purchase info from '%s%s'", self.url, url)
-        bundle = json.load(self.get(url))
-        bundle['games'] = []  # made-up field: list of games it contains
-        bundlekey = bundle['product']['machine_name']
-
-        # Loop each game in the bundle
-        games = {}
-        for game in bundle['subproducts']:
-            gamekey = game['machine_name']
-
-            # Add game name to its bundle game list
-            bundle['games'].append(gamekey)
-
-            # Add custom fields and insert game in games dict (overwriting)
-            game['bundle'] = bundlekey  # made-up field: bundle it was retrieved from
-            games[gamekey] = game
-
-        # remove the now redundant "subproducts" list
-        del bundle['subproducts']
-
-        # Remove useless fields, that may not be present anyway
-        bundle.pop('subscriptions', None)
-
-        # Move 'products' sub-dict to root
-        for k, v in bundle['product'].items():
-            bundle[k] = v
-        del bundle['product']
-
-        # Sort games list
-        bundle['games'].sort()
-
-        # Batch-processing: do not update nor save bundles and games dict
-        if batch:
-            out = ({bundlekey:bundle}, games)
-            if queue:
-                queue.put(out)
-                return
-            else:
-                return out
-
-        # Add bundle to bundles list
-        self.games.update(games)
-        self.bundles[bundlekey] = bundle
-        self._save_data()
-
-
     def download(self, name, path=None, bittorrent=False,
                  dtype=None, arch=None, platform=None, serverfile=None,
-                 type_pref=".deb", arch_pref="64",
-                 retry=True):
+                 type_pref=".deb", arch_pref="64"):
 
         game = self.get_game(name)
+
+        # Files may have been replaced since the last update
+        entitlement = None
+        if game.get('entitlement'):
+            entitlement = self._read_purchase(game['bundle'])[1].get(game['entitlement'])
+            if not entitlement:
+                raise HumbleBundleError("'%s' has no files. Try --update" % name)
+            game['downloads'] = self._parse(humblesite.game_downloads, entitlement)
+
         d = self._choose_download(name=name, dtype=dtype, arch=arch,
                                   platform=platform, serverfile=serverfile,
                                   type_pref=type_pref, arch_pref=arch_pref)
@@ -311,32 +385,8 @@ class HumbleBundle(httpbot.HttpBot):
             log.error("Selected download has no URL")
             return
 
-        # Check if URL has expired
-        try:
-            ttl = int(parse_qs(urlsplit(url).query)['ttl'][0])
-        except KeyError:
-            ttl = 0  # No TTL
-        except (IndexError, ValueError) as e:
-            ttl = -1  # Invalid TTL
-        if ttl and ttl < time.time():
-            if not retry:
-                raise HumbleBundleError("Game data for '%s' expired %s." %
-                                        (name, time.ctime(ttl)))
-
-            log.debug("Game data for '%s' expired %s, will update and retry.",
-                      name, time.ctime(ttl))
-            self._load_key(self.bundles.get(game.get('bundle', ''),
-                                            {}).get('gamekey', ''))
-            return self.download(name=name,
-                                 path=path,
-                                 dtype=dtype,
-                                 arch=arch,
-                                 platform=platform,
-                                 bittorrent=bittorrent,
-                                 type_pref=type_pref,
-                                 arch_pref=arch_pref,
-                                 serverfile=serverfile,
-                                 retry=False)
+        if entitlement:
+            url = self._signed_url(game, entitlement, url)
 
         print("Downloading '%s' [%s]\t%s" % (
             game['human_name'], game['machine_name'], self._download_info(d)))
@@ -347,7 +397,7 @@ class HumbleBundle(httpbot.HttpBot):
             if not e.code in (403, 404):
                 raise
             raise HumbleBundleError(
-                "Download error: %d %s. URL may be outdated, try --update." %
+                "Download error: %d %s" %
                 (e.code, e.reason))
 
     def _download_basename(self, d):
@@ -652,85 +702,6 @@ class HumbleBundle(httpbot.HttpBot):
             raise HumbleBundleError("Bundle not found: %s" % name)
 
 
-    def get(self, url, postdata=None):
-
-        def urlabspath(url):
-            return urlsplit(urljoin('/', url)).path.lower()
-
-        def save_cookies(res, force=False):
-            if force or 'Set-Cookie' in res.info():
-                log.debug("Saving cookies to '%s'", self.cookiejar.filename)
-                try:
-                    self.cookiejar.save()
-                    os.chmod(self.cookiejar.filename, 0o600)
-                except IOError as e:
-                    log.error("Error saving cookies: %s", e)
-
-        requested_url = urlabspath(url)
-        current_url = ""
-        try:
-            res = super(HumbleBundle, self).get(url, postdata)
-            save_cookies(res)
-            # Was it successful? That is, not redirected TO an authorization
-            # page that requires special handling.
-            current_url = urlabspath(res.geturl())
-            if (current_url == requested_url or
-                current_url not in self.auth_urls):
-                return res
-        except httpbot.HTTPError as e:
-            # Unauthorized (requires login) or something else?
-            if not e.code == 401:
-                raise
-
-        # Humble Guard (Browser Verification Code sent via email)
-        if current_url == "/user/humbleguard":
-            raise HumbleBundleError(
-                    "Browser verification code required."
-                    " Check your email and retry with --code")
-
-        # Login form
-        if not (self.username and self.password):
-            raise HumbleBundleError(
-                "Username or password are blank. "
-                "Set with --username and --password and try again")
-
-        log.info("Authenticating at '%s/processlogin'", self.url)
-
-        try:
-            # Could also get the token from res.headers.get("Set-Cookie")
-            token = re.search(r"\s+value=['\"]([^'\"]+)['\"]",
-                              re.search(r"(<input\s+[^>]*\s+name\s*=\s*"
-                                        "['\"]_le_csrf_token['\"][^>]*>)",
-                                        res.read()).groups()[0]).groups()[0]
-        except Exception as e:
-            raise HumbleBundleError("Could not retrieve token: %r", e)
-
-        try:
-            res = super(HumbleBundle, self).get("/processlogin",
-                                                {'goto'    : url,
-                                                 'username': self.username,
-                                                 'password': self.password,
-                                                 '_le_csrf_token': token})
-            save_cookies(res, force=True)
-
-        except httpbot.HTTPError as e:
-            # 'Bad Request', 'Unauthorized' or 'Forbidden' are expected
-            # in case of wrong passwords
-            if e.code in [400, 401, 403]:
-                raise HumbleBundleError(
-                    "Could not log in. Either username/password are"
-                    " not correct, or a ReCaptcha validation is required."
-                    " Log in using a real browser, inspect the cookies created"
-                    " and provide the value of _simpleauth_sess with --auth")
-            raise
-
-        # Was it already redirected to the page requested?
-        if requested_url == urlabspath(res.geturl()):
-            return res
-
-        return self.get(url, postdata)
-
-
 
 def main(argv=None):
     if argv == None:
@@ -738,21 +709,12 @@ def main(argv=None):
     args, parser = parseargs(argv)
     logging.basicConfig(level=getattr(logging, args.loglevel.upper(), None),
                         format='%(asctime)s\t%(levelname)-8s\t%(message)s')
-    log.debug(args)
-    config = read_config(args)
-
-    username = args.username or config['username'] or HB_USERNAME
-    password = args.password or config['password'] or HB_PASSWORD
-
-    hb = HumbleBundle(username, password,
-                      args.auth, args.code,
-                      debug=args.debug)
-
-    if args.update:
-        hb.update()
 
     if args.clear:
-        clear_auth(args)
+        clear_auth()
+        return
+
+    hb = HumbleBundle(read_session(args), debug=args.debug, update=args.update)
 
     if args.list is not None:
         games = hb.games
@@ -778,10 +740,8 @@ def main(argv=None):
             return
         print_key('machine_name', 'Game')
         print_key('human_name', 'Name')
-        print_key('human_name', 'Developer', obj=game.get('payee',{}))
-        print_key('URL')
         print_key('', 'Bundles')
-        for bundle in hb.bundles.itervalues():
+        for bundle in hb.bundles.values():
             if game.get('machine_name', '') in bundle.get('games', []):
                 print("\t%s [%s]" % (bundle['human_name'],
                                      bundle['machine_name']))
@@ -810,8 +770,6 @@ def main(argv=None):
             return
         print_key('machine_name', 'Bundle')
         print_key('human_name', 'Name')
-        print_key('Category')
-        print_key('familyamount', 'Price US$')
         print_key('', 'Games')
         for name in sorted(bundle['games']):
             game = hb.get_game(name)
@@ -842,98 +800,39 @@ def main(argv=None):
         hb.uninstall(args.uninstall, args.method)
 
     else:
-        if not (args.update or args.clear):
+        if not args.update:
             parser.print_usage()
 
 
-def clear_auth(args, appname=None, authfile=None, cookiejar=None):
-    '''Clear all authentication data and delete related files'''
-
-    appname   = appname   or APPNAME
-    authfile  = authfile  or AUTHFILE
+def clear_auth(cookiejar=None):
+    '''Delete the saved session'''
     cookiejar = cookiejar or COOKIEJAR
-
-    authfiles = [cookiejar]
-
-    log.info("Clearing all authentication data")
-
-    if args.keyring and keyring:
-        try:
-            log.debug("Removing credentials from keyring")
-            keyring.delete_password(appname, appname)
-        except AttributeError as e:
-            log.warning("Error removing keyring credentials. Outdated library? (%s)", e)
-    else:
-        authfiles.append(authfile)
-
-    for auth in authfiles:
-        try:
-            log.debug("Deleting '%s'", auth)
-            os.remove(auth)
-        except OSError as e:
-            log.debug(e)
-
+    try:
+        log.debug("Deleting '%s'", cookiejar)
+        os.remove(cookiejar)
+    except OSError as e:
+        log.debug(e)
     log.info("Finished clearing authentication")
 
 
-def read_config(args, appname=None, authfile=None):
-    appname   = appname   or APPNAME
-    authfile  = authfile  or AUTHFILE
-
-    username = ""
-    password = ""
-
-    # read
-    if args.keyring and keyring:
-        log.debug("Reading credentials from keyring")
+def read_session(args):
+    '''Session cookie given in the command line, as (name, value). None if not given'''
+    if args.auth:
+        session = humblesite.parse_session(args.auth)
+        source = "--auth"
+    elif args.cookies:
+        source = "'%s'" % args.cookies
         try:
-            username, password = (
-                keyring.get_password(appname, appname).split('\n') +
-                ['\n']
-            )[:2]
-        except AttributeError as e:
-            # Check for old keyring format and migrate before throwing warning
-            data = keyring.get_password(appname, '')
-            if data:
-                log.info("Migrating credentials to new keyring format")
-                keyring.set_password(appname, appname, data)
-                try:
-                    keyring.delete_password(appname, '')
-                except AttributeError as e:
-                    log.warning("Error deleting old keyring. Outdated library? (%s)", e)
-            else:
-                log.warning("Credentials not found in keyring. First time usage?")
-        except IOError as e:  # keyring sometimes raises this
-            log.error(e)
+            with open(args.cookies) as fd:
+                session = humblesite.find_session(json.load(fd))
+        except (IOError, ValueError) as e:
+            raise HumbleBundleError("Could not read cookies from %s: %s" % (source, e))
     else:
-        log.debug("Reading credentials from '%s'" % authfile)
-        try:
-            with open(authfile, 'r') as fd:
-                username, password = (fd.read().splitlines() + ['\n'])[:2]
-        except IOError as e:
-            if e.errno == 2:  # No such file or directory
-                log.warning("Credentials file not found. First time usage?")
-            else:
-                log.error(e)
-
-    # save
-    if args.username or args.password:
-        log.info("Saving credentials")
-        if args.keyring and keyring:
-            keyring.set_password(appname, appname,
-                                 '%s\n%s' % (args.username or username,
-                                             args.password or password,))
-        else:
-            try:
-                with open(authfile, 'w') as fd:
-                    fd.write("%s\n%s\n" % (args.username or username,
-                                           args.password or password,))
-                os.chmod(authfile, 0o600)
-            except IOError as e:
-                log.error(e)
-
-    return dict(username=username,
-                password=password,)
+        return None
+    if not session:
+        raise HumbleBundleError("No %s... cookie in %s" %
+                                (humblesite.SESSION_COOKIE_PREFIX, source))
+    return session
 
 
 def parseargs(argv=None):
@@ -956,20 +855,15 @@ def parseargs(argv=None):
                             " rebuilding the cache")
 
     group = parser.add_argument_group("Authentication Options")
-    group.add_argument('-U', '--username', dest='username',
-                        help="Account login, the user's email")
-    group.add_argument('-P', '--password', dest='password',
-                        help="Account password")
-    group.add_argument('-A', '--auth', dest='auth',
-                        help="Account _simpleauth_sess cookie value")
-    group.add_argument('-c', '--code',
-                       help="Browser verification code sent by email")
+    group.add_argument('-A', '--auth', dest='auth', metavar="NAME=VALUE",
+                        help="Session cookie, whose name starts with %s" %
+                            humblesite.SESSION_COOKIE_PREFIX)
+    group.add_argument('-c', '--cookies', dest='cookies', metavar="FILE",
+                       help="JSON file with a list of browser cookies,"
+                            " to read the session cookie from")
     group.add_argument('-C', '--clear',
                        default=False, action="store_true",
-                       help="Clear all authentication data, deleting related files")
-    group.add_argument('-K', '--keyring',
-                       default=False, action="store_true",
-                       help="Use keyring for authentication")
+                       help="Delete the saved session")
 
     group = parser.add_argument_group("Commands")
     group.add_argument('-l', '--list', dest='list',
@@ -1043,12 +937,11 @@ def parseargs(argv=None):
 
 
 def cli():
-    global APPNAME, CONFIGDIR, CACHEDIR, AUTHFILE, COOKIEJAR
+    global APPNAME, CONFIGDIR, CACHEDIR, COOKIEJAR
 
     APPNAME   = osp.basename(osp.splitext(__file__)[0])
     CONFIGDIR = xdg.save_config_path(APPNAME)  # creates the dir
     CACHEDIR  = osp.join(xdg.xdg_cache_home, APPNAME)
-    AUTHFILE  = osp.join(CONFIGDIR, "login.conf")
     COOKIEJAR = osp.join(CONFIGDIR, "cookies.txt")
     # No changes in DATADIR
 

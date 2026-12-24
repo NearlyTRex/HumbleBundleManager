@@ -13,7 +13,7 @@ It's like `apt-get` for Humble Bundle :)
 Requirements
 ------------
 
-- **Python** (tested in Python 2.7, can easily be ported to Python 3)
+- **Python 3**
 - **Bash** (for the install hooks. Some may require version 4+)
 
 Python and Bash are already installed by default in virtually all GNU/Linux distros.
@@ -24,12 +24,11 @@ Dependencies
 
 - [lxml](http://lxml.de)
 - [Progressbar](https://code.google.com/p/python-progressbar)
-- [Python Keyring Lib](https://github.com/jaraco/keyring)
 - [PyXDG](https://freedesktop.org/wiki/Software/pyxdg/)
 
 The above can be installed in any modern Debian-like distros (like Ubuntu/Mint) with:
 
-	sudo apt-get install python-{lxml,progressbar,keyring,xdg}
+	sudo apt-get install python3-{lxml,progressbar,xdg}
 
 
 Install
@@ -84,12 +83,13 @@ Adapted from `--help`:
 		                rebuilding the cache
 
 	Login options:
-	  -U|--username USERNAME
-		                Account login, the user's email
-	  -P|--password PASSWORD
-		                Account password
-	  -A|--auth AUTH
-		                Account _simpleauth_sess cookie
+	  -A|--auth NAME=VALUE
+		                Session cookie, whose name starts with ory_session_
+	  -c|--cookies FILE
+		                JSON file with a list of browser cookies, to read
+		                the session cookie from
+	  -C|--clear
+		                Delete the saved session
 
 
 	Commands:
@@ -160,19 +160,21 @@ Command line interface is heavily inspired on `apt` workflow:
 Examples and sample output:
 ---------------------------
 
-Authenticating (only needed once, it stores credentials in keyring):
+Authenticating. Sign in to humblebundle.com with a browser and copy the cookie whose
+name starts with `ory_session_`. The session is saved, and lasts 90 days:
 
-	$ humblebundle --username 'user@gmail.com' --password '1234' --update --list
+	$ humblebundle --auth 'ory_session_abc=1234' --update --list
+
+Humble Bundle has no public API, so the library is read from its website, and older
+purchases that Humble Bundle has not yet moved to its new site are not listed.
 
 
 Show bundle and game info:
 
-	$ humblebundle --show-bundle androidbundle5
+	$ humblebundle --show-bundle 01234567-89ab-cdef-0123-456789abcdef
 
-	Bundle    : androidbundle5
+	Bundle    : 01234567-89ab-cdef-0123-456789abcdef
 	Name      : Humble Bundle with Android 5
-	Category  : bundle
-	Price US$ :
 	Games     :
 		Beat Hazard Ultra	[beathazardultra]
 		Beat Hazard Ultra	[beathazardultra_android]
@@ -202,11 +204,9 @@ Show bundle and game info:
 
 	Game      : solar_android_pc
 	Name      : Solar 2
-	Developer : Murudai
-	URL       : http://murudai.com
 	Bundles   :
-		Humble Bundle with Android 5 [androidbundle5]
-		Humble Bundle: PC and Android 8 [androidbundle8]
+		Humble Bundle with Android 5 [01234567-89ab-cdef-0123-456789abcdef]
+		Humble Bundle: PC and Android 8 [89abcdef-0123-4567-89ab-cdef01234567]
 	Downloads :
 		android
 			Download            	 45.3 MB	Solar2_Android_1.13_1388267491.apk
@@ -243,21 +243,21 @@ Usage as a library
 
     import humblebundle
 
-    hb = HumbleBundle('user@gmail.com', '1234')
+    hb = humblebundle.HumbleBundle(('ory_session_abc', '1234'))
 
     hb.update()
 
     for name in hb.games:
         game = hb.get_game(name)
           # or simply hb.games[name] - It's a dictonary! (for now)
-        print game['human_name']
+        print(game['human_name'])
 
         # Blame Humble Bundle for their weird dictionary structure, not me!
         for platforms in game.get('downloads', []):
             for download in platforms.get('download_struct', []):
                 url = download.get('url', {}).get('web', '')
                 if url:
-                   print url
+                   print(url)
 
 
     filename = hb.download('dontmove', platform='linux', arch=64)
@@ -279,7 +279,7 @@ Contributing
 
 Patches are welcome! Fork, hack, request pull! Here is my current to-do list:
 
-- **Better documentation**: Improve this `README`, document `installers/` usage, custom `hooks/` interface, explain how credentials are used and stored, `gamedata.json` format and usage, config dir structure. And, most important, describe the install mechanics in more detail.
+- **Better documentation**: Improve this `README`, document `installers/` usage, custom `hooks/` interface, `gamedata.json` format and usage, config dir structure. And, most important, describe the install mechanics in more detail.
 
 - **Classes**: convert the games and bundles dictionaries to classes with attributes and methods. `HumbleBundle.get_game()` would return a `Game` instance, methods `.install()`, `.download()` etc would be there and not on the "main" HumbleBundle class.
 
